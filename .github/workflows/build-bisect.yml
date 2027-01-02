@@ -61,17 +61,19 @@ name: Build A235F kernel (RWX off + one bisect symbol, plain and kptools) + boot
 #   arm64pan      CONFIG_ARM64_PAN
 #   swttbr0pan    CONFIG_ARM64_SW_TTBR0_PAN
 #
-# Every variant still emits TWO images from the one kernel build, both repacked by the
-# same magiskboot path against the same stock boot.img:
+# Each variant emits ONE boot image and ONE flashable zip, both carrying the kernel
+# exactly as built, with no KernelPatch in them:
 #
 #   boot-plain-<symbol>.img  + A235F-Ezzeldine-plain-<symbol>.zip   kernel as built
-#   boot-kp-<symbol>.img     + A235F-Ezzeldine-kp-<symbol>.zip      kptools-patched kernel
-#                                                                  (KernelPatch 0.14.0, no superkey)
+#
+# KernelPatch still runs at the end of the pipeline (kptools 0.14.0, no superkey) and its
+# output is uploaded as bare kernels - kernel-patched and kernel-kp-blob.gz-dtb - but it
+# adds no patched boot image and no patched zip to the artifact.
 #
 # The job fails unless the selected symbol is off in out/.config, every other bisect
 # symbol is still =y, the kernel inside boot-plain-<symbol>.img is the unpatched Image
-# byte for byte, the kernel inside boot-kp-<symbol>.img is the patched kernel byte for
-# byte, and the two differ.
+# byte for byte, the ramdisk is untouched, and kernel-patched really differs from the
+# unpatched Image.
 #
 # Actions -> "Build A235F kernel (RWX off + one bisect symbol, plain and kptools) + boot.img"
 #            -> Run workflow -> pick the symbol
@@ -694,7 +696,7 @@ jobs:
           echo "=== kptools report, the lines that matter ==="
           grep -E 'kernel version|version=|compile_time|map|anchor|image_size|DTB|dtb|no symbol|patch done|superkey|paging_init|CFI' kptools.log || true
 
-      - name: Build both boot images and verify them
+      - name: Build the plain boot image and verify it
         run: |
           set -e
           if [ -f boot.img.lz4 ]; then
@@ -712,71 +714,53 @@ jobs:
           chmod +x mb/lib/x86_64/libmagiskboot.so
           MB=$PWD/mb/lib/x86_64/libmagiskboot.so
 
-          # Two images from one kernel build, both repacked by this same magiskboot path
-          # against the same stock boot.img: one with the kernel exactly as built, one with
-          # the kptools-patched kernel. The plain one is the control - if it does not boot,
-          # nothing about the patch is being tested.
-          rm -rf work-plain work-kp verify-plain verify-kp
-          mkdir -p work-plain work-kp verify-plain verify-kp
+          # One image only: the kernel exactly as built, repacked by this magiskboot path
+          # against the stock boot.img. No KernelPatch anywhere in it. This is what he
+          # flashes for this bisect step.
+          rm -rf work-plain verify-plain
+          mkdir -p work-plain verify-plain
           ( cd work-plain
             $MB unpack -h ../stock-boot.img
-            echo "=== stock components (plain) ==="; ls -l
+            echo "=== stock components ==="; ls -l
           )
           cp work-plain/header stock-header.txt 2>/dev/null || true
-          ( cd work-kp
-            $MB unpack -h ../stock-boot.img
-            echo "=== stock components (kp) ==="; ls -l
-          )
 
           cp kernel-plain-blob.gz-dtb work-plain/kernel
-          cp kernel-kp-blob.gz-dtb work-kp/kernel
-          ls -l work-plain/kernel work-kp/kernel
+          ls -l work-plain/kernel
 
           ( cd work-plain
             $MB repack ../stock-boot.img ../boot-plain-$SYMBOL.img
           )
-          ( cd work-kp
-            $MB repack ../stock-boot.img ../boot-kp-$SYMBOL.img
-          )
-          ls -l boot-plain-$SYMBOL.img boot-kp-$SYMBOL.img
+          ls -l boot-plain-$SYMBOL.img
 
           ( cd verify-plain
             $MB unpack -h ../boot-plain-$SYMBOL.img
             echo "=== components of boot-plain-$SYMBOL.img ==="; ls -l
           )
-          ( cd verify-kp
-            $MB unpack -h ../boot-kp-$SYMBOL.img
-            echo "=== components of boot-kp-$SYMBOL.img ==="; ls -l
-          )
 
           PS=$(stat -c%s verify-plain/kernel)
-          KS=$(stat -c%s verify-kp/kernel)
           P=$(sha256sum verify-plain/kernel | cut -d' ' -f1)
-          K=$(sha256sum verify-kp/kernel | cut -d' ' -f1)
+          U=$(sha256sum kernel-unpatched | cut -d' ' -f1)
           UP=$(head -c "$PS" kernel-unpatched | sha256sum | cut -d' ' -f1)
-          XP=$(head -c "$KS" kernel-patched | sha256sum | cut -d' ' -f1)
+          KP=$(sha256sum kernel-patched | cut -d' ' -f1)
           echo "kernel in boot-plain-$SYMBOL.img : $P ($PS bytes)"
-          echo "kernel in boot-kp-$SYMBOL.img    : $K ($KS bytes)"
-          echo "unpatched Image (built)      : $(sha256sum kernel-unpatched | cut -d' ' -f1)"
-          echo "patched kernel (kptools)     : $(sha256sum kernel-patched | cut -d' ' -f1)"
-          echo "unpatched prefix check       : $UP"
-          echo "patched prefix check         : $XP"
+          echo "unpatched Image (built)          : $U"
+          echo "unpatched prefix check           : $UP"
+          echo "patched kernel (kptools)         : $KP"
 
           if [ "$P" != "$UP" ]; then
             echo "::error::the kernel inside boot-plain-$SYMBOL.img is not the unpatched Image."
             exit 1
           fi
           echo "OK - boot-plain-$SYMBOL.img carries the unpatched Image byte for byte."
-          if [ "$K" != "$XP" ]; then
-            echo "::error::the kernel inside boot-kp-$SYMBOL.img is not the kptools-patched kernel."
+
+          # kptools still runs, at the end of the pipeline. Prove its output is really a
+          # different kernel, so a silent no-op patch cannot pass unnoticed.
+          if [ "$KP" = "$U" ]; then
+            echo "::error::kernel-patched is identical to the unpatched Image - the kptools step did nothing."
             exit 1
           fi
-          echo "OK - boot-kp-$SYMBOL.img carries the kptools-patched kernel byte for byte."
-          if [ "$P" = "$K" ]; then
-            echo "::error::the two boot images carry the same kernel - the patch is not in boot-kp-$SYMBOL.img."
-            exit 1
-          fi
-          echo "OK - the two kernels differ, so boot-kp-$SYMBOL.img is the patched one."
+          echo "OK - kernel-patched differs from the unpatched Image."
 
           if [ -f work-plain/ramdisk.cpio ] && [ -f verify-plain/ramdisk.cpio ]; then
             R1=$(sha256sum verify-plain/ramdisk.cpio | cut -d' ' -f1)
@@ -785,15 +769,8 @@ jobs:
             echo "plain ramdisk original : $R2"
             if [ "$R1" != "$R2" ]; then echo "::error::Ramdisk changed in the plain image."; exit 1; fi
           fi
-          if [ -f work-kp/ramdisk.cpio ] && [ -f verify-kp/ramdisk.cpio ]; then
-            R3=$(sha256sum verify-kp/ramdisk.cpio | cut -d' ' -f1)
-            R4=$(sha256sum work-kp/ramdisk.cpio | cut -d' ' -f1)
-            echo "kp ramdisk in image    : $R3"
-            echo "kp ramdisk original    : $R4"
-            if [ "$R3" != "$R4" ]; then echo "::error::Ramdisk changed in the kp image."; exit 1; fi
-          fi
 
-      - name: Package the two TWRP-flashable zips (AnyKernel3)
+      - name: Package the plain AnyKernel3 zip
         run: |
           set -e
           git clone --depth 1 https://github.com/osm0sis/AnyKernel3.git ak3
@@ -806,18 +783,13 @@ jobs:
           sed -i "s|^kernel.string=.*|kernel.string=A235F Ezzeldine plain $SYMBOL|" ak3/anykernel.sh
           ( cd ak3 && zip -r9 ../A235F-Ezzeldine-plain-$SYMBOL.zip . -x '*.git*' )
 
-          cp kernel-kp-blob.gz-dtb ak3/Image.gz-dtb
-          sed -i "s|^kernel.string=.*|kernel.string=A235F Ezzeldine kp $SYMBOL|" ak3/anykernel.sh
-          ( cd ak3 && zip -r9 ../A235F-Ezzeldine-kp-$SYMBOL.zip . -x '*.git*' )
-
-          ls -l A235F-Ezzeldine-plain-$SYMBOL.zip A235F-Ezzeldine-kp-$SYMBOL.zip
+          ls -l A235F-Ezzeldine-plain-$SYMBOL.zip
           unzip -l A235F-Ezzeldine-plain-$SYMBOL.zip | head -20
-          unzip -l A235F-Ezzeldine-kp-$SYMBOL.zip | head -20
 
           # Every output he flashes must be here, or the run fails now instead of shipping
-          # an artifact that is quietly missing the images.
-          for F in boot-plain-$SYMBOL.img boot-kp-$SYMBOL.img \
-                   A235F-Ezzeldine-plain-$SYMBOL.zip A235F-Ezzeldine-kp-$SYMBOL.zip \
+          # an artifact that is quietly missing the image.
+          for F in boot-plain-$SYMBOL.img \
+                   A235F-Ezzeldine-plain-$SYMBOL.zip \
                    out/arch/arm64/boot/Image kernel-plain-blob.gz-dtb \
                    kernel-kp-blob.gz-dtb kernel-patched; do
             if [ ! -s "$F" ]; then
@@ -830,16 +802,16 @@ jobs:
           # The run page renders this, so the artifact name, sizes, file list and
           # digests can be read back without downloading the artifact.
           {
-            echo "## a235f-pair-$SYMBOL"
+            echo "## a235f-plain-$SYMBOL"
             echo ""
             echo '```'
-            ls -l boot-plain-$SYMBOL.img boot-kp-$SYMBOL.img A235F-Ezzeldine-plain-$SYMBOL.zip A235F-Ezzeldine-kp-$SYMBOL.zip kernel-plain-blob.gz-dtb kernel-kp-blob.gz-dtb kernel-patched out/arch/arm64/boot/Image
+            ls -l boot-plain-$SYMBOL.img A235F-Ezzeldine-plain-$SYMBOL.zip kernel-plain-blob.gz-dtb kernel-kp-blob.gz-dtb kernel-patched out/arch/arm64/boot/Image
             echo ""
-            sha256sum boot-plain-$SYMBOL.img boot-kp-$SYMBOL.img A235F-Ezzeldine-plain-$SYMBOL.zip A235F-Ezzeldine-kp-$SYMBOL.zip
+            sha256sum boot-plain-$SYMBOL.img A235F-Ezzeldine-plain-$SYMBOL.zip
             echo '```'
             echo ""
-            echo "pair total bytes: $(stat -c %s A235F-Ezzeldine-plain-$SYMBOL.zip A235F-Ezzeldine-kp-$SYMBOL.zip | awk '{s+=$1} END {print s}')"
-            echo "kernel Image bytes: $(stat -c %s out/arch/arm64/boot/Image)"
+            echo "boot image bytes: $(stat -c %s boot-plain-$SYMBOL.img)"
+            echo "zip bytes: $(stat -c %s A235F-Ezzeldine-plain-$SYMBOL.zip)"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload
@@ -851,9 +823,7 @@ jobs:
           # boot images and zips were silently left out of the artifact.
           path: |
             boot-plain-${{ inputs.symbol }}.img
-            boot-kp-${{ inputs.symbol }}.img
             A235F-Ezzeldine-plain-${{ inputs.symbol }}.zip
-            A235F-Ezzeldine-kp-${{ inputs.symbol }}.zip
             out/arch/arm64/boot/Image
             kernel-plain-blob.gz-dtb
             kernel-kp-blob.gz-dtb
