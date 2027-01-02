@@ -92,6 +92,7 @@ on:
           - secsysup
           - secparam
           - knoxncm
+          - knoxncm-pan
           - arm64pan
           - swttbr0pan
 
@@ -330,31 +331,34 @@ jobs:
           echo "defconfig now says: $(grep -E 'SEC_DEBUG|SEC_BOOTSTAT' $D | tr '\n' ' ')"
 
           case "$SYMBOL" in
-            secdebug)          ONE=CONFIG_SEC_DEBUG ;;
-            secsysup)          ONE=CONFIG_SEC_SYSUP ;;
-            secparam)          ONE=CONFIG_SEC_PARAM ;;
-            knoxncm)           ONE=CONFIG_KNOX_NCM ;;
-            arm64pan)          ONE=CONFIG_ARM64_PAN ;;
-            swttbr0pan)        ONE=CONFIG_ARM64_SW_TTBR0_PAN ;;
+            secdebug)          EXTRA="" ;;
+            secsysup)          EXTRA=CONFIG_SEC_SYSUP ;;
+            secparam)          EXTRA=CONFIG_SEC_PARAM ;;
+            knoxncm)           EXTRA=CONFIG_KNOX_NCM ;;
+            knoxncm-pan)       EXTRA="CONFIG_KNOX_NCM CONFIG_ARM64_PAN" ;;
+            arm64pan)          EXTRA=CONFIG_ARM64_PAN ;;
+            swttbr0pan)        EXTRA=CONFIG_ARM64_SW_TTBR0_PAN ;;
             *)
-              echo "::error::unknown symbol '$SYMBOL' - pick one of secdebug, secsysup, secparam, knoxncm, arm64pan, swttbr0pan."
+              echo "::error::unknown symbol '$SYMBOL' - pick one of secdebug, secsysup, secparam, knoxncm, knoxncm-pan, arm64pan, swttbr0pan."
               exit 1
               ;;
           esac
-          echo "this build turns off: $ONE (dispatch input: $SYMBOL)"
+          echo "this build turns off: CONFIG_SEC_DEBUG CONFIG_SEC_BOOTSTAT $EXTRA (dispatch input: $SYMBOL)"
 
-          NAME=${ONE#CONFIG_}
-          if ! grep -rqE "^[[:space:]]*(menu)?config[[:space:]]+$NAME\$" \
-               --include='Kconfig*' --exclude-dir=.git --exclude-dir=out \
-               --exclude-dir=Documentation . ; then
-            echo "::error::$ONE is not defined anywhere in this tree's Kconfig files - refusing to guess."
-            exit 1
-          fi
-          sed -i "s|^$ONE=y\$|# $ONE is not set|" $D
-          if ! grep -qxE "# $ONE is not set" $D; then
-            echo "# $ONE is not set" >> $D
-          fi
-          echo "defconfig now says: $(grep -E "^# $ONE is not set\$" $D)"
+          for ONE in $EXTRA; do
+            NAME=${ONE#CONFIG_}
+            if ! grep -rqE "^[[:space:]]*(menu)?config[[:space:]]+$NAME\$" \
+                 --include='Kconfig*' --exclude-dir=.git --exclude-dir=out \
+                 --exclude-dir=Documentation . ; then
+              echo "::error::$ONE is not defined anywhere in this tree's Kconfig files - refusing to guess."
+              exit 1
+            fi
+            sed -i "s|^$ONE=y\$|# $ONE is not set|" $D
+            if ! grep -qxE "# $ONE is not set" $D; then
+              echo "# $ONE is not set" >> $D
+            fi
+            echo "defconfig now says: $(grep -E "^# $ONE is not set\$" $D)"
+          done
 
           # sec_bootstat is a sub-feature of sec_debug: the code lives in
           # drivers/samsung/debug/sec_bootstat.c, and its only callers
@@ -403,7 +407,7 @@ jobs:
           # and knox_collect_conntrack_data. Give the header those four functions as static
           # stubs that answer "feature inactive" when the module is not built. One file, and
           # the callers stay exactly as Samsung wrote them.
-          if [ "$ONE" = "CONFIG_KNOX_NCM" ]; then
+          case " $EXTRA " in *" CONFIG_KNOX_NCM "*)
             python3 - <<'FIX_NCM'
           import pathlib
           
@@ -439,13 +443,13 @@ jobs:
           path.write_text(text.replace(old, new, 1))
           print("guarded the four NCM functions in include/net/ncm.h")
           FIX_NCM
-          fi
+          ;; esac
 
           # every other bisect symbol must still be exactly what the tree ships
           for OTHER in CONFIG_SEC_SYSUP CONFIG_SEC_PARAM CONFIG_KNOX_NCM CONFIG_ARM64_PAN CONFIG_ARM64_SW_TTBR0_PAN; do
-            if [ "$OTHER" = "$ONE" ]; then continue; fi
+            case " $EXTRA " in *" $OTHER "*) continue ;; esac
             if ! grep -qxE "$OTHER=y" $D; then
-              echo "::error::$OTHER is not =y in the defconfig - this build must leave everything except SEC_DEBUG, SEC_BOOTSTAT and $ONE alone."
+              echo "::error::$OTHER is not =y in the defconfig - this build must leave everything except SEC_DEBUG, SEC_BOOTSTAT and $EXTRA alone."
               exit 1
             fi
           done
@@ -599,24 +603,27 @@ jobs:
 
           # ===== proof that the change took effect, and that nothing else moved =====
           case "$SYMBOL" in
-            secdebug)          ONE=CONFIG_SEC_DEBUG ;;
-            secsysup)          ONE=CONFIG_SEC_SYSUP ;;
-            secparam)          ONE=CONFIG_SEC_PARAM ;;
-            knoxncm)           ONE=CONFIG_KNOX_NCM ;;
-            arm64pan)          ONE=CONFIG_ARM64_PAN ;;
-            swttbr0pan)        ONE=CONFIG_ARM64_SW_TTBR0_PAN ;;
+            secdebug)          EXTRA="" ;;
+            secsysup)          EXTRA=CONFIG_SEC_SYSUP ;;
+            secparam)          EXTRA=CONFIG_SEC_PARAM ;;
+            knoxncm)           EXTRA=CONFIG_KNOX_NCM ;;
+            knoxncm-pan)       EXTRA="CONFIG_KNOX_NCM CONFIG_ARM64_PAN" ;;
+            arm64pan)          EXTRA=CONFIG_ARM64_PAN ;;
+            swttbr0pan)        EXTRA=CONFIG_ARM64_SW_TTBR0_PAN ;;
             *) echo "::error::unknown symbol '$SYMBOL'"; exit 1 ;;
           esac
           FAIL=0
-          echo "=== the selected symbol must be off in out/.config ==="
-          if LINE=$(grep -E "^$ONE=" out/.config); then
-            echo "$LINE   <-- STILL ENABLED, this build was supposed to turn it off"
-            FAIL=1
-          elif grep -qxE "# $ONE is not set" out/.config; then
-            echo "# $ONE is not set   <-- as intended"
-          else
-            echo "$ONE: absent from .config (its dependencies are unmet, so it is off)"
-          fi
+          echo "=== the symbols this build turns off must be off in out/.config ==="
+          for ONE in $EXTRA; do
+            if LINE=$(grep -E "^$ONE=" out/.config); then
+              echo "$LINE   <-- STILL ENABLED, this build was supposed to turn it off"
+              FAIL=1
+            elif grep -qxE "# $ONE is not set" out/.config; then
+              echo "# $ONE is not set   <-- as intended"
+            else
+              echo "$ONE: absent from .config (its dependencies are unmet, so it is off)"
+            fi
+          done
           echo "=== STRICT_KERNEL_RWX must be off, it is the base of every variant ==="
           if LINE=$(grep -E '^CONFIG_STRICT_KERNEL_RWX=' out/.config); then
             echo "$LINE   <-- STILL ENABLED"
@@ -642,11 +649,11 @@ jobs:
           done
           echo "=== every other bisect symbol must still be =y ==="
           for OTHER in CONFIG_SEC_SYSUP CONFIG_SEC_PARAM CONFIG_KNOX_NCM CONFIG_ARM64_PAN CONFIG_ARM64_SW_TTBR0_PAN; do
-            if [ "$OTHER" = "$ONE" ]; then continue; fi
+            case " $EXTRA " in *" $OTHER "*) continue ;; esac
             if grep -qxE "$OTHER=y" out/.config; then
               echo "$OTHER=y   <-- left alone, as intended"
             else
-              echo "::error::$OTHER is not =y in out/.config - this build must change only $ONE."
+              echo "::error::$OTHER is not =y in out/.config - this build must leave everything except SEC_DEBUG, SEC_BOOTSTAT and $EXTRA alone."
               FAIL=1
             fi
           done
