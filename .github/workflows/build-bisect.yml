@@ -383,6 +383,390 @@ jobs:
           import pathlib
           import re
 
+
+# Put this at .github/workflows/build-alloff.yml in your fork.
+#
+# Fourth image in the bisect, and the last one worth building: RWX off, everything else
+# back at stock. What the three before it did:
+#   all-eight-off   compiled, linked, hung on the Samsung splash (raw boot.img)
+#   hardening-off   hung on the same splash, flashed as the AnyKernel3 zip
+#   rwx-kaslr       hung on the same splash, so PAN was innocent
+# No crash log anywhere: his pstore only carries pmsg-ramoops-0, which is user-space
+# pmsg, not the kernel console. So the bisect is the only instrument left, and one
+# symbol remains:
+#
+#   CONFIG_STRICT_KERNEL_RWX   kernel text/rodata read-only       -> off (patched in arch/Kconfig)
+#   CONFIG_RANDOMIZE_BASE      KASLR                              -> stock value (=y), NOT touched
+#   CONFIG_ARM64_PAN           Privileged Access Never, hardware  -> stock value (=y), NOT touched
+#   CONFIG_ARM64_SW_TTBR0_PAN  Privileged Access Never, TTBR0_EL1 -> stock value (=y), NOT touched
+#
+#   CONFIG_SEC_DEBUG           Samsung debug / ramdump core       -> left =y
+#   CONFIG_SEC_PARAM           Samsung param partition            -> left =y
+#   CONFIG_SEC_SYSUP           Samsung system update              -> left =y
+#   CONFIG_KNOX_NCM            Samsung Network Context Module     -> left =y
+#
+# Why this is the image that matters: a runtime kernel patcher writes into kernel text
+# and rodata after boot. STRICT_KERNEL_RWX is the symbol that makes those pages
+# read-only, so if it is the one that stops the boot, the answer for his goal is
+# different from "the kernel cannot be hardened". KASLR is a relocation, not a
+# protection, and the patcher does not need PAN off. This image keeps both.
+#
+# Nothing else changed from the builds that compiled and produced a verified boot.img:
+# appended DTB, KernelSU off, DEFEX/KDP off, the same toolchain, the same magiskboot
+# repack and verify steps, and the four Samsung symbols untouched so no stub file is
+# needed and no init/main.c or Makefile edit comes back.
+#
+# The stock boot.img.lz4 / boot.img at the repo root is only READ from. It is the
+# template: its header and ramdisk are what every repack is built on. Never replace it.
+#
+# Guards, each printing ::error:: and exiting 1, so the job can never hand back a kernel
+# that was not actually changed:
+#   - PART 0 proves in the tree, before anything is edited, that KASLR is declared and
+#     the STRICT_KERNEL_RWX block still has the shape the patch rewrites
+#   - PART 1 proves git shows no change to the KASLR line or either PAN line, so all
+#     three stay at the value the tree ships with
+#   - PART 2 patches the arch/Kconfig STRICT_KERNEL_RWX block and proves git sees exactly
+#     two changed lines there, with the STRICT_MODULE_RWX block untouched
+#   - PART 3 proves the four Samsung symbols are still =y and still compiled
+#   - after "make <defconfig>", out/.config must show RWX off, and KASLR, both PAN
+#     symbols and the four Samsung symbols all =y
+#   - the run log and out/.config are uploaded as an artifact when the job fails, so a
+#     compile error can be read in full instead of from a pasted excerpt
+#
+# THE BISECT. One dispatch, one symbol, one run. The base of every variant is the config
+# that has been booting - STRICT_KERNEL_RWX off, RANDOMIZE_BASE and both PAN symbols at
+# their stock value, the four Samsung symbols on - and the input turns off exactly one
+# more symbol, so each run answers one question:
+#
+#   secdebug      CONFIG_SEC_DEBUG          (first, because sec_debug hooks fault handling)
+#   secsysup      CONFIG_SEC_SYSUP
+#   secparam      CONFIG_SEC_PARAM
+#   knoxncm       CONFIG_KNOX_NCM
+#   arm64pan      CONFIG_ARM64_PAN
+#   swttbr0pan    CONFIG_ARM64_SW_TTBR0_PAN
+#
+# Each variant emits ONE boot image and ONE flashable zip, both carrying the kernel
+# exactly as built, with no KernelPatch in them:
+#
+#   boot-plain-<symbol>.img  + A235F-Ezzeldine-plain-<symbol>.zip   kernel as built
+#
+# KernelPatch still runs at the end of the pipeline (kptools 0.14.0, no superkey) and its
+# output is uploaded as bare kernels - kernel-patched and kernel-kp-blob.gz-dtb - but it
+# adds no patched boot image and no patched zip to the artifact.
+#
+# The job fails unless the selected symbol is off in out/.config, every other bisect
+# symbol is still =y, the kernel inside boot-plain-<symbol>.img is the unpatched Image
+# byte for byte, the ramdisk is untouched, and kernel-patched really differs from the
+# unpatched Image.
+#
+# Actions -> "Build A235F kernel (RWX off + one bisect symbol, plain and kptools) + boot.img"
+#            -> Run workflow -> pick the symbol
+# Artifact: a235f-pair-<symbol>
+
+on:
+  workflow_dispatch:
+    inputs:
+      symbol:
+        description: 'The one symbol this build turns off, on top of the RWX-off base'
+        required: true
+        default: 'secdebug'
+        type: choice
+        options:
+          - secdebug
+          - secsysup
+          - secparam
+          - knoxncm
+          - arm64pan
+          - swttbr0pan
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    env:
+      SYMBOL: ${{ inputs.symbol }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential cpio flex git kmod libelf-dev \
+            libncurses-dev libssl-dev lz4 make openssl perl python3 \
+            rsync tar xz-utils unzip zip zlib1g-dev zstd
+          sudo ln -sf /lib/x86_64-linux-gnu/libtinfo.so.6 /usr/lib/x86_64-linux-gnu/libtinfo.so.5
+
+      - name: Patch the tree
+        run: |
+          set -e
+          echo "SYMBOL=[$SYMBOL]"
+          D=arch/arm64/configs/vendor/a23_eur_open_defconfig
+
+          # KSU off - it is what caused the APatch/FolkPatch bootloops
+          sed -i 's|^CONFIG_KSU=y|# CONFIG_KSU is not set|' $D
+          sed -i 's|^CONFIG_KSU_MANUAL_HOOK=y|# CONFIG_KSU_MANUAL_HOOK is not set|' $D
+          sed -i 's|^source "drivers/kernelsu/Kconfig"|# removed: kernelsu dir absent|' drivers/Kconfig
+
+          # kernel name: the defconfig already ships CONFIG_LOCALVERSION="-Ezzeldine".
+          # The sed keeps that true if the line is ever edited again, and the check below
+          # proves the value the build actually uses, instead of looking for an old name.
+          sed -i 's|^CONFIG_LOCALVERSION=.*|CONFIG_LOCALVERSION="-Ezzeldine"|' $D
+          if ! grep -qx 'CONFIG_LOCALVERSION="-Ezzeldine"' $D; then
+            echo '::error::the defconfig does not end up with CONFIG_LOCALVERSION="-Ezzeldine" - refusing to build a kernel with the wrong name.'
+            exit 1
+          fi
+          echo "kernel name: $(grep -E '^CONFIG_LOCALVERSION=' $D)"
+
+          # smaller + faster
+          sed -i 's|^CONFIG_DEBUG_INFO=y|# CONFIG_DEBUG_INFO is not set|' $D
+          sed -i 's|^CONFIG_IKHEADERS=y|# CONFIG_IKHEADERS is not set|' $D
+
+          # DEFEX + KDP off (the config that already boots on his device)
+          sed -i 's|^CONFIG_SECURITY_DEFEX=y|# CONFIG_SECURITY_DEFEX is not set|' $D
+          sed -i 's|^CONFIG_KDP_CRED=y|# CONFIG_KDP_CRED is not set|' $D
+          sed -i 's|^CONFIG_KDP_NS=y|# CONFIG_KDP_NS is not set|' $D
+
+          # appended DTB - same as the build that already boots on the device
+          sed -i 's|^# CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE is not set|CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE=y|' $D
+          if ! grep -q '^CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE=y' $D; then
+            echo 'CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE=y' >> $D
+          fi
+
+
+          # ===== PART 0: the one, checked in the tree before anything is edited =====
+          # This build switches off RWX in arch/Kconfig and touches nothing else: KASLR
+          # and both PAN symbols keep the value the tree ships with. Before the patch the
+          # tree is checked: KASLR must still be declared once, and the STRICT_KERNEL_RWX
+          # block must still have the shape the patch rewrites. The KASLR and PAN code
+          # paths are checked too, so a tree that drifted under them fails here by name.
+          for SYM in RANDOMIZE_BASE; do
+            if [ "$(grep -cE "^[[:space:]]*config[[:space:]]+$SYM\$" arch/arm64/Kconfig)" != "1" ]; then
+              echo "::error::arch/arm64/Kconfig does not declare 'config $SYM' exactly once - the tree is not what this workflow was written for."
+              exit 1
+            fi
+          done
+          python3 - <<'HARDEN_CHECK'
+          import pathlib, sys
+
+          problems = []
+
+
+          def fail(msg):
+              problems.append(msg)
+
+
+          def read(path):
+              p = pathlib.Path(path)
+              if not p.exists():
+                  fail("%s is missing" % path)
+                  return []
+              return p.read_text().splitlines()
+
+
+          def kconfig_block(path, name):
+              """The body of one 'config NAME' block, stripped, or None."""
+              lines = read(path)
+              idx = [i for i, l in enumerate(lines) if l.strip() == "config " + name]
+              if len(idx) != 1:
+                  fail("%s declares 'config %s' %d times, expected 1" % (path, name, len(idx)))
+                  return None
+              i, body = idx[0] + 1, []
+              while i < len(lines) and (lines[i] == "" or lines[i][0] in " \t"):
+                  body.append(lines[i].strip())
+                  i += 1
+              return body
+
+
+          def guard_ranges(lines, sym):
+              """Index ranges inside an #if frame testing sym (not its #else)."""
+              stack, ranges, start = [], [], None
+              for i, line in enumerate(lines):
+                  s = line.strip()
+                  if s.startswith("#if"):
+                      stack.append(sym in s)
+                      if stack[-1]:
+                          start = i
+                  elif s.startswith("#else") or s.startswith("#elif"):
+                      if stack and stack[-1]:
+                          if start is not None:
+                              ranges.append((start, i))
+                              start = None
+                          stack[-1] = False
+                  elif s.startswith("#endif"):
+                      if stack:
+                          was = stack.pop()
+                          if was and start is not None:
+                              ranges.append((start, i))
+                              start = None
+              return ranges
+
+
+          def inside(i, ranges):
+              return any(a < i < b for a, b in ranges)
+
+
+          # 1. ARM64_SW_TTBR0_PAN: a plain optional bool, nothing else in the block
+          body = kconfig_block("arch/arm64/Kconfig", "ARM64_SW_TTBR0_PAN")
+          if body is not None:
+              for kw in ("default", "select", "depends"):
+                  if any(l.startswith(kw) for l in body):
+                      fail("the ARM64_SW_TTBR0_PAN block in arch/arm64/Kconfig grew a '%s' line - it is no longer a plain optional bool" % kw)
+              if not any(l.startswith("bool ") for l in body):
+                  fail("the ARM64_SW_TTBR0_PAN block in arch/arm64/Kconfig lost its bool prompt line")
+
+          # 2. ARM64_PAN: a bool that defaults to y
+          body = kconfig_block("arch/arm64/Kconfig", "ARM64_PAN")
+          if body is not None:
+              if not any(l.startswith("bool ") for l in body):
+                  fail("the ARM64_PAN block in arch/arm64/Kconfig lost its bool prompt line")
+              if "default y" not in body:
+                  fail("the ARM64_PAN block in arch/arm64/Kconfig no longer says 'default y' - a missing defconfig line would no longer mean off")
+
+          # 3. RANDOMIZE_BASE: and the two symbols it drags with it
+          body = kconfig_block("arch/arm64/Kconfig", "RANDOMIZE_BASE")
+          if body is not None:
+              if not any(l.startswith("bool ") for l in body):
+                  fail("the RANDOMIZE_BASE block in arch/arm64/Kconfig lost its bool prompt line")
+              for need in ("select RELOCATABLE", "select ARM64_MODULE_PLTS if MODULES"):
+                  if need not in body:
+                      fail("the RANDOMIZE_BASE block in arch/arm64/Kconfig no longer carries '%s' - what else turns off with it has changed" % need)
+
+          # 4. arch/Kconfig: the STRICT_KERNEL_RWX block the patch rewrites
+          PROMPT = 'bool "Make kernel text and rodata read-only" if ARCH_OPTIONAL_KERNEL_RWX'
+          DEFAULT = "default !ARCH_OPTIONAL_KERNEL_RWX || ARCH_OPTIONAL_KERNEL_RWX_DEFAULT"
+          body = kconfig_block("arch/Kconfig", "STRICT_KERNEL_RWX")
+          if body is not None:
+              if PROMPT not in body:
+                  fail("the STRICT_KERNEL_RWX prompt line in arch/Kconfig is not the expected one - the patch would refuse to run")
+              if DEFAULT not in body:
+                  fail("the STRICT_KERNEL_RWX default line in arch/Kconfig is not the expected one - the patch would refuse to run")
+          ak = read("arch/Kconfig")
+          if ak and sum(1 for l in ak if l.strip() == DEFAULT) != 2:
+              fail("arch/Kconfig no longer carries the STRICT_*_RWX default line exactly twice - the module block check would refuse to run")
+
+          # 5. uaccess.h: the TTBR0 helpers, their no-op #else, and the PAN fallback
+          ua_path = "arch/arm64/include/asm/uaccess.h"
+          ua = read(ua_path)
+          if ua:
+              ua_text = "\n".join(ua)
+              ranges = guard_ranges(ua, "CONFIG_ARM64_SW_TTBR0_PAN")
+              if not ranges:
+                  fail("%s has no #ifdef CONFIG_ARM64_SW_TTBR0_PAN block" % ua_path)
+              for i, l in enumerate(ua):
+                  if "__uaccess_ttbr0_disable" in l or "__uaccess_ttbr0_enable" in l:
+                      if not inside(i, ranges):
+                          fail("%s:%d defines or calls a TTBR0 helper outside the guard" % (ua_path, i + 1))
+              for fn in ("uaccess_ttbr0_disable", "uaccess_ttbr0_enable"):
+                  want = "static inline bool %s(void)\n{\n\treturn false;\n}" % fn
+                  if want not in ua_text:
+                      fail("%s no longer has the no-op %s() in its #else branch - callers would fail to compile" % (ua_path, fn))
+              for macro in ("__uaccess_disable(alt)", "__uaccess_enable(alt)"):
+                  if macro not in ua_text:
+                      fail("%s lost the %s macro" % (ua_path, macro))
+              if ua_text.count("CONFIG_ARM64_PAN") < 2:
+                  fail("%s no longer gates its ALTERNATIVE user-access macros on CONFIG_ARM64_PAN" % ua_path)
+
+          # 6. asm-uaccess.h: the asm macros and their empty #else
+          au_path = "arch/arm64/include/asm/asm-uaccess.h"
+          au = read(au_path)
+          if au:
+              au_text = "\n".join(au)
+              if not guard_ranges(au, "CONFIG_ARM64_SW_TTBR0_PAN"):
+                  fail("%s has no #ifdef CONFIG_ARM64_SW_TTBR0_PAN block" % au_path)
+              for macro in ("uaccess_ttbr0_disable", "uaccess_ttbr0_enable"):
+                  if (".macro\t%s" % macro) not in au_text and (".macro %s" % macro) not in au_text:
+                      fail("%s no longer defines the %s macro in its #else branch - asm callers would fail to assemble"
+                           % (au_path, macro))
+
+          # 7. the field, the helper and the reserved area that come and go with it
+          for path, needle in (("arch/arm64/include/asm/thread_info.h", "ttbr0"),
+                               ("arch/arm64/include/asm/mmu_context.h", "update_saved_ttbr0")):
+              lines = read(path)
+              if lines and needle in "\n".join(lines) and not guard_ranges(lines, "CONFIG_ARM64_SW_TTBR0_PAN"):
+                  fail("%s mentions %s but has no #ifdef CONFIG_ARM64_SW_TTBR0_PAN block" % (path, needle))
+
+          kp = read("arch/arm64/include/asm/kernel-pgtable.h")
+          if kp:
+              if "#define RESERVED_TTBR0_SIZE\t(0)" not in "\n".join(kp):
+                  fail("arch/arm64/include/asm/kernel-pgtable.h no longer defines RESERVED_TTBR0_SIZE as 0 outside the config")
+
+          if problems:
+              for p in problems:
+                  print("::error::" + p)
+              sys.exit(1)
+
+          print("PART 0 ok: the STRICT_KERNEL_RWX block is where this build expects it, and")
+          print("           the KASLR and PAN code paths are intact - this build leaves KASLR and")
+          print("           both PAN symbols at their stock value and switches only RWX off.")
+          HARDEN_CHECK
+
+          # ===== the one symbol this build turns off, on top of the RWX-off base =====
+          # Base of every variant: STRICT_KERNEL_RWX off (done below in arch/Kconfig) and
+          # everything else exactly as the tree ships. This turns off exactly one more.
+          case "$SYMBOL" in
+            secdebug)          ONE=CONFIG_SEC_DEBUG ;;
+            secsysup)          ONE=CONFIG_SEC_SYSUP ;;
+            secparam)          ONE=CONFIG_SEC_PARAM ;;
+            knoxncm)           ONE=CONFIG_KNOX_NCM ;;
+            arm64pan)          ONE=CONFIG_ARM64_PAN ;;
+            swttbr0pan)        ONE=CONFIG_ARM64_SW_TTBR0_PAN ;;
+            *)
+              echo "::error::unknown symbol '$SYMBOL' - pick one of secdebug, secsysup, secparam, knoxncm, arm64pan, swttbr0pan."
+              exit 1
+              ;;
+          esac
+          echo "this build turns off: $ONE (dispatch input: $SYMBOL)"
+
+          NAME=${ONE#CONFIG_}
+          if ! grep -rqE "^[[:space:]]*(menu)?config[[:space:]]+$NAME\$" \
+               --include='Kconfig*' --exclude-dir=.git --exclude-dir=out \
+               --exclude-dir=Documentation . ; then
+            echo "::error::$ONE is not defined anywhere in this tree's Kconfig files - refusing to guess."
+            exit 1
+          fi
+          sed -i "s|^$ONE=y\$|# $ONE is not set|" $D
+          if ! grep -qxE "# $ONE is not set" $D; then
+            echo "# $ONE is not set" >> $D
+          fi
+          echo "defconfig now says: $(grep -E "^# $ONE is not set\$" $D)"
+
+          # sec_bootstat is a sub-feature of sec_debug: the code lives in
+          # drivers/samsung/debug/sec_bootstat.c, and its only callers
+          # (fs/pstore/ss_platform_log.c and init/main.c) are compiled in under
+          # CONFIG_SEC_BOOTSTAT alone. With SEC_DEBUG off the link failed on
+          # "ss_platform_log.c: undefined reference to sec_boot_stat_add", so this
+          # dependent symbol goes off with its parent. Same variant, one more line.
+          if [ "$ONE" = "CONFIG_SEC_DEBUG" ]; then
+            sed -i 's|^CONFIG_SEC_BOOTSTAT=y$|# CONFIG_SEC_BOOTSTAT is not set|' $D
+            if grep -qxE 'CONFIG_SEC_BOOTSTAT=y' $D; then
+              echo "::error::CONFIG_SEC_BOOTSTAT is still =y while SEC_DEBUG is off - the link would fail on sec_boot_stat_add again."
+              exit 1
+            fi
+            echo "defconfig now says: $(grep -E 'SEC_BOOTSTAT' $D)"
+          fi
+
+          # SEC_BOOTSTAT's device-init-time accounting in init/main.c uses sec_debug types
+          # and the DEVICE_INIT_TIME_100MS constant, which only exist when CONFIG_SEC_DEBUG
+          # is on. With SEC_DEBUG off that block does not compile, so its guard gets the
+          # extra condition. One line, only in this variant.
+          if [ "$ONE" = "CONFIG_SEC_DEBUG" ]; then
+            sed -i 's|^#ifdef CONFIG_SEC_BOOTSTAT$|#if defined(CONFIG_SEC_BOOTSTAT) \&\& defined(CONFIG_SEC_DEBUG)|' init/main.c
+            echo "init/main.c guard now: $(grep -n 'defined(CONFIG_SEC_DEBUG)' init/main.c | head -1)"
+            if ! grep -q 'defined(CONFIG_SEC_DEBUG)' init/main.c; then
+              echo "::error::the CONFIG_SEC_BOOTSTAT guard in init/main.c was not rewritten - refusing to build a tree that cannot compile."
+              exit 1
+            fi
+          fi
+
+          # The panel debug code defines ss_register_dpci() under CONFIG_SEC_DEBUG but
+          # calls it under CONFIG_SEC_PARAM, so with SEC_DEBUG off the call has no
+          # definition and clang stops on -Wimplicit-function-declaration. Give the call
+          # the same condition as the definition.
+          if [ "$ONE" = "CONFIG_SEC_DEBUG" ]; then
+            python3 - <<'FIX_DPCI'
+          import pathlib
+          import re
+
           path = pathlib.Path("techpack/display/msm/samsung/ss_dsi_panel_debug.c")
           text = path.read_text()
           new, n = re.subn(
