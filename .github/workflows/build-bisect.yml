@@ -16,10 +16,11 @@ name: Build A235F kernel (RWX off + one bisect symbol, plain and kptools) + boot
 #   CONFIG_ARM64_PAN           Privileged Access Never, hardware  -> stock value (=y), NOT touched
 #   CONFIG_ARM64_SW_TTBR0_PAN  Privileged Access Never, TTBR0_EL1 -> stock value (=y), NOT touched
 #
-#   CONFIG_SEC_DEBUG           Samsung debug / ramdump core       -> left =y
+#   CONFIG_SEC_DEBUG           Samsung debug / ramdump core       -> OFF (needs 3 source repairs)
+#   CONFIG_SEC_BOOTSTAT        sec_debug boot-time accounting     -> OFF (depends on SEC_DEBUG)
 #   CONFIG_SEC_PARAM           Samsung param partition            -> left =y
 #   CONFIG_SEC_SYSUP           Samsung system update              -> left =y
-#   CONFIG_KNOX_NCM            Samsung Network Context Module     -> left =y
+#   CONFIG_KNOX_NCM            Samsung Network Context Module     -> OFF in the knoxncm dispatch
 #
 # Why this is the image that matters: a runtime kernel patcher writes into kernel text
 # and rodata after boot. STRICT_KERNEL_RWX is the symbol that makes those pages
@@ -49,12 +50,11 @@ name: Build A235F kernel (RWX off + one bisect symbol, plain and kptools) + boot
 #   - the run log and out/.config are uploaded as an artifact when the job fails, so a
 #     compile error can be read in full instead of from a pasted excerpt
 #
-# THE BISECT. One dispatch, one symbol, one run. The base of every variant is the config
-# that has been booting - STRICT_KERNEL_RWX off, RANDOMIZE_BASE and both PAN symbols at
-# their stock value, the four Samsung symbols on - and the input turns off exactly one
-# more symbol, so each run answers one question:
+# THE BISECT. One dispatch, one run. Every build now turns off the same base:
+# STRICT_KERNEL_RWX (arch/Kconfig), SEC_DEBUG and SEC_BOOTSTAT (defconfig, plus the three
+# source repairs those need), and the dispatch input adds one more symbol on top:
 #
-#   secdebug      CONFIG_SEC_DEBUG          (first, because sec_debug hooks fault handling)
+#   secdebug      CONFIG_SEC_DEBUG          (already off in the base, so this is the base alone)
 #   secsysup      CONFIG_SEC_SYSUP
 #   secparam      CONFIG_SEC_PARAM
 #   knoxncm       CONFIG_KNOX_NCM
@@ -316,9 +316,19 @@ jobs:
           print("           both PAN symbols at their stock value and switches only RWX off.")
           HARDEN_CHECK
 
-          # ===== the one symbol this build turns off, on top of the RWX-off base =====
-          # Base of every variant: STRICT_KERNEL_RWX off (done below in arch/Kconfig) and
-          # everything else exactly as the tree ships. This turns off exactly one more.
+          # ===== what this build turns off =====
+          # Four symbols are off together: STRICT_KERNEL_RWX (patched below in arch/Kconfig),
+          # SEC_DEBUG, SEC_BOOTSTAT, and the symbol the dispatch names. SEC_DEBUG off is what
+          # makes the three source repairs further down necessary.
+          for BASE_SYM in CONFIG_SEC_DEBUG CONFIG_SEC_BOOTSTAT; do
+            sed -i "s|^$BASE_SYM=y\$|# $BASE_SYM is not set|" $D
+            if ! grep -qxE "# $BASE_SYM is not set" $D; then
+              echo "# $BASE_SYM is not set" >> $D
+            fi
+          done
+          echo "base off: CONFIG_SEC_DEBUG, CONFIG_SEC_BOOTSTAT"
+          echo "defconfig now says: $(grep -E 'SEC_DEBUG|SEC_BOOTSTAT' $D | tr '\n' ' ')"
+
           case "$SYMBOL" in
             secdebug)          ONE=CONFIG_SEC_DEBUG ;;
             secsysup)          ONE=CONFIG_SEC_SYSUP ;;
@@ -352,34 +362,27 @@ jobs:
           # CONFIG_SEC_BOOTSTAT alone. With SEC_DEBUG off the link failed on
           # "ss_platform_log.c: undefined reference to sec_boot_stat_add", so this
           # dependent symbol goes off with its parent. Same variant, one more line.
-          if [ "$ONE" = "CONFIG_SEC_DEBUG" ]; then
-            sed -i 's|^CONFIG_SEC_BOOTSTAT=y$|# CONFIG_SEC_BOOTSTAT is not set|' $D
-            if grep -qxE 'CONFIG_SEC_BOOTSTAT=y' $D; then
-              echo "::error::CONFIG_SEC_BOOTSTAT is still =y while SEC_DEBUG is off - the link would fail on sec_boot_stat_add again."
-              exit 1
-            fi
-            echo "defconfig now says: $(grep -E 'SEC_BOOTSTAT' $D)"
+          if grep -qxE 'CONFIG_SEC_BOOTSTAT=y' $D; then
+            echo "::error::CONFIG_SEC_BOOTSTAT is still =y while SEC_DEBUG is off - the link would fail on sec_boot_stat_add again."
+            exit 1
           fi
 
           # SEC_BOOTSTAT's device-init-time accounting in init/main.c uses sec_debug types
           # and the DEVICE_INIT_TIME_100MS constant, which only exist when CONFIG_SEC_DEBUG
           # is on. With SEC_DEBUG off that block does not compile, so its guard gets the
           # extra condition. One line, only in this variant.
-          if [ "$ONE" = "CONFIG_SEC_DEBUG" ]; then
-            sed -i 's|^#ifdef CONFIG_SEC_BOOTSTAT$|#if defined(CONFIG_SEC_BOOTSTAT) \&\& defined(CONFIG_SEC_DEBUG)|' init/main.c
-            echo "init/main.c guard now: $(grep -n 'defined(CONFIG_SEC_DEBUG)' init/main.c | head -1)"
-            if ! grep -q 'defined(CONFIG_SEC_DEBUG)' init/main.c; then
-              echo "::error::the CONFIG_SEC_BOOTSTAT guard in init/main.c was not rewritten - refusing to build a tree that cannot compile."
-              exit 1
-            fi
+          sed -i 's|^#ifdef CONFIG_SEC_BOOTSTAT$|#if defined(CONFIG_SEC_BOOTSTAT) \&\& defined(CONFIG_SEC_DEBUG)|' init/main.c
+          echo "init/main.c guard now: $(grep -n 'defined(CONFIG_SEC_DEBUG)' init/main.c | head -1)"
+          if ! grep -q 'defined(CONFIG_SEC_DEBUG)' init/main.c; then
+            echo "::error::the CONFIG_SEC_BOOTSTAT guard in init/main.c was not rewritten - refusing to build a tree that cannot compile."
+            exit 1
           fi
 
           # The panel debug code defines ss_register_dpci() under CONFIG_SEC_DEBUG but
           # calls it under CONFIG_SEC_PARAM, so with SEC_DEBUG off the call has no
           # definition and clang stops on -Wimplicit-function-declaration. Give the call
           # the same condition as the definition.
-          if [ "$ONE" = "CONFIG_SEC_DEBUG" ]; then
-            python3 - <<'FIX_DPCI'
+          python3 - <<'FIX_DPCI'
           import pathlib
           import re
 
@@ -394,13 +397,12 @@ jobs:
           path.write_text(new)
           print("guarded the ss_register_dpci call in ss_dsi_panel_debug.c")
           FIX_DPCI
-          fi
 
           # every other bisect symbol must still be exactly what the tree ships
-          for OTHER in CONFIG_SEC_DEBUG CONFIG_SEC_SYSUP CONFIG_SEC_PARAM CONFIG_KNOX_NCM CONFIG_ARM64_PAN CONFIG_ARM64_SW_TTBR0_PAN; do
+          for OTHER in CONFIG_SEC_SYSUP CONFIG_SEC_PARAM CONFIG_KNOX_NCM CONFIG_ARM64_PAN CONFIG_ARM64_SW_TTBR0_PAN; do
             if [ "$OTHER" = "$ONE" ]; then continue; fi
             if ! grep -qxE "$OTHER=y" $D; then
-              echo "::error::$OTHER is not =y in the defconfig - this build must leave everything except $ONE alone."
+              echo "::error::$OTHER is not =y in the defconfig - this build must leave everything except SEC_DEBUG, SEC_BOOTSTAT and $ONE alone."
               exit 1
             fi
           done
@@ -586,8 +588,17 @@ jobs:
             echo "::error::out/.config does not carry CONFIG_LOCALVERSION=\"-Ezzeldine\" - the kernel would ship with the wrong name."
             FAIL=1
           fi
+          echo "=== SEC_DEBUG and SEC_BOOTSTAT must be off in out/.config ==="
+          for OFF_SYM in CONFIG_SEC_DEBUG CONFIG_SEC_BOOTSTAT; do
+            if grep -qxE "$OFF_SYM=y" out/.config; then
+              echo "$OFF_SYM=y   <-- STILL ENABLED"
+              FAIL=1
+            else
+              echo "$OFF_SYM is off   <-- as intended"
+            fi
+          done
           echo "=== every other bisect symbol must still be =y ==="
-          for OTHER in CONFIG_SEC_DEBUG CONFIG_SEC_SYSUP CONFIG_SEC_PARAM CONFIG_KNOX_NCM CONFIG_ARM64_PAN CONFIG_ARM64_SW_TTBR0_PAN; do
+          for OTHER in CONFIG_SEC_SYSUP CONFIG_SEC_PARAM CONFIG_KNOX_NCM CONFIG_ARM64_PAN CONFIG_ARM64_SW_TTBR0_PAN; do
             if [ "$OTHER" = "$ONE" ]; then continue; fi
             if grep -qxE "$OTHER=y" out/.config; then
               echo "$OTHER=y   <-- left alone, as intended"
