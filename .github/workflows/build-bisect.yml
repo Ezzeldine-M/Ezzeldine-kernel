@@ -397,6 +397,49 @@ jobs:
           path.write_text(new)
           print("guarded the ss_register_dpci call in ss_dsi_panel_debug.c")
           FIX_DPCI
+          # KNOX_NCM off drops net/ncm, but the network stack calls its functions unguarded
+          # (net/core/sock.c, net/netfilter/nf_conntrack_core.c, net/ipv4/udp.c), so the
+          # link failed on check_ncm_flag, check_intermediate_flag, get_intermediate_timeout
+          # and knox_collect_conntrack_data. Give the header those four functions as static
+          # stubs that answer "feature inactive" when the module is not built. One file, and
+          # the callers stay exactly as Samsung wrote them.
+          if [ "$ONE" = "CONFIG_KNOX_NCM" ]; then
+            python3 - <<'FIX_NCM'
+          import pathlib
+          
+          path = pathlib.Path("include/net/ncm.h")
+          text = path.read_text()
+          old = """/* The list of function which is being referenced */
+          extern unsigned int check_ncm_flag(void);
+          extern void knox_collect_conntrack_data(struct nf_conn *ct, int startStop, int where);
+          extern bool kfifo_status(void);
+          extern void insert_data_kfifo_kthread(struct knox_socket_metadata* knox_socket_metadata);
+          extern unsigned int check_intermediate_flag(void);
+          extern unsigned int get_intermediate_timeout(void);
+          """
+          new = """/* The list of function which is being referenced */
+          #if IS_ENABLED(CONFIG_KNOX_NCM)
+          extern unsigned int check_ncm_flag(void);
+          extern void knox_collect_conntrack_data(struct nf_conn *ct, int startStop, int where);
+          extern bool kfifo_status(void);
+          extern void insert_data_kfifo_kthread(struct knox_socket_metadata* knox_socket_metadata);
+          extern unsigned int check_intermediate_flag(void);
+          extern unsigned int get_intermediate_timeout(void);
+          #else
+          /* KNOX_NCM is off, so net/ncm is not built: the callers in the network stack get the
+           * "feature inactive" answers instead of undefined references at link time. */
+          static inline unsigned int check_ncm_flag(void) { return 0; }
+          static inline void knox_collect_conntrack_data(struct nf_conn *ct, int startStop, int where) { }
+          static inline unsigned int check_intermediate_flag(void) { return 0; }
+          static inline unsigned int get_intermediate_timeout(void) { return 0; }
+          #endif
+          """
+          if old not in text:
+              raise SystemExit("::error::the NCM function block in include/net/ncm.h is not where it was expected - refusing to build")
+          path.write_text(text.replace(old, new, 1))
+          print("guarded the four NCM functions in include/net/ncm.h")
+          FIX_NCM
+          fi
 
           # every other bisect symbol must still be exactly what the tree ships
           for OTHER in CONFIG_SEC_SYSUP CONFIG_SEC_PARAM CONFIG_KNOX_NCM CONFIG_ARM64_PAN CONFIG_ARM64_SW_TTBR0_PAN; do
