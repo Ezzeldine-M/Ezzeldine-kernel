@@ -814,6 +814,19 @@ jobs:
           unzip -l A235F-Ezzeldine-plain-$SYMBOL.zip | head -20
           unzip -l A235F-Ezzeldine-kp-$SYMBOL.zip | head -20
 
+          # Every output he flashes must be here, or the run fails now instead of shipping
+          # an artifact that is quietly missing the images.
+          for F in boot-plain-$SYMBOL.img boot-kp-$SYMBOL.img \
+                   A235F-Ezzeldine-plain-$SYMBOL.zip A235F-Ezzeldine-kp-$SYMBOL.zip \
+                   out/arch/arm64/boot/Image kernel-plain-blob.gz-dtb \
+                   kernel-kp-blob.gz-dtb kernel-patched; do
+            if [ ! -s "$F" ]; then
+              echo "::error::expected output $F is missing or empty - refusing to upload an incomplete pair."
+              exit 1
+            fi
+          done
+          echo "all named outputs are present"
+
           # The run page renders this, so the artifact name, sizes, file list and
           # digests can be read back without downloading the artifact.
           {
@@ -833,11 +846,14 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: a235f-pair-${{ inputs.symbol }}
+          # These four are ${{ inputs.symbol }}, not $SYMBOL: the action is not a shell and
+          # does not expand environment variables, so a bare $SYMBOL matched no file and the
+          # boot images and zips were silently left out of the artifact.
           path: |
-            boot-plain-$SYMBOL.img
-            boot-kp-$SYMBOL.img
-            A235F-Ezzeldine-plain-$SYMBOL.zip
-            A235F-Ezzeldine-kp-$SYMBOL.zip
+            boot-plain-${{ inputs.symbol }}.img
+            boot-kp-${{ inputs.symbol }}.img
+            A235F-Ezzeldine-plain-${{ inputs.symbol }}.zip
+            A235F-Ezzeldine-kp-${{ inputs.symbol }}.zip
             out/arch/arm64/boot/Image
             kernel-plain-blob.gz-dtb
             kernel-kp-blob.gz-dtb
@@ -846,7 +862,7 @@ jobs:
             build.log
             out/.config
             stock-header.txt
-          if-no-files-found: warn
+          if-no-files-found: error
 
       - name: Upload logs when the build fails
         if: failure()
